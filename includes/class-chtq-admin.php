@@ -92,7 +92,7 @@ final class CHTQ_Admin {
 				<div class="notice notice-success is-dismissible"><p>Saved.</p></div>
 			<?php endif; ?>
 			<?php if ( $s['paused'] ) : ?>
-				<div class="notice notice-error"><p><strong>Sending is paused:</strong> <?php echo esc_html( $s['paused'] ); ?></p></div>
+				<div class="notice notice-error"><p><strong>Sending is paused:</strong> <?php echo esc_html( $s['paused'] ); ?><?php if ( $s['paused_at'] ) : ?> (since <?php echo esc_html( get_date_from_gmt( gmdate( 'Y-m-d H:i:s', $s['paused_at'] ), 'M j, g:i a T' ) ); ?>)<?php endif; ?>. FunnelKit already counts the waiting emails as sent. Fix the cause in toSend, then run <code>wp chtq resume</code>.</p></div>
 			<?php endif; ?>
 			<?php if ( $problems ) : ?>
 				<div class="notice notice-warning"><p><strong>Pre-building is paused:</strong> FunnelKit changed (<?php echo esc_html( implode( '; ', $problems ) ); ?>). Broadcasts still send through the queue.</p></div>

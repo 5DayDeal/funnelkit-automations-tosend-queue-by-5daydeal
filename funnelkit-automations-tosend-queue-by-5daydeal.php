@@ -3,7 +3,7 @@
  * Plugin Name: FunnelKit Automations toSend Queue Plugin by 5DayDeal.com
  * Plugin URI: https://github.com/5DayDeal/funnelkit-automations-tosend-queue-by-5daydeal
  * Description: Queues FunnelKit Automations broadcast emails and sends them through toSend's batch API at your team's full speed, and can pre-build scheduled broadcasts so they all go out at the scheduled minute. Order emails and automations are untouched.
- * Version: 2.9.0
+ * Version: 2.9.1
  * Requires PHP: 7.4
  * Author: 5DayDeal.com (Griffin Stewart)
  * Author URI: https://5daydeal.com
@@ -127,6 +127,8 @@ final class CHTQ {
 			'workers'    => 6,      // parallel requests per drain
 			'rate'       => 'auto', // emails a second at most: 'auto' = 95% of toSend's limit_per_second, a number to override, 0 = no limit
 			'paused'     => '',     // set when toSend refuses a whole batch (credit, auth)
+			'paused_at'  => 0,      // unix time the pause was set
+			'pause_mailed_at' => 0, // unix time the pause alert email went out, 0 = not yet
 			'prebuild'   => false,  // build scheduled broadcasts ahead of their send time
 			'prebuild_min'  => 1000, // only broadcasts with at least this many recipients
 			'build_workers' => 4,    // parallel FunnelKit builders (one cron line each)
@@ -136,6 +138,67 @@ final class CHTQ {
 
 	public static function save( $s ) {
 		update_option( self::OPT, $s, false );
+	}
+
+	/**
+	 * True when a request ended without a clear answer from toSend, so the batch is resent
+	 * with the same body and Idempotency-Key instead of being judged.
+	 *
+	 * HTTP code 0 means no response was read at all, so it counts as unclear on its own,
+	 * whatever the error code says. A transfer that curl_multi never finished (the run loop
+	 * ended on a CURLM error) reports code 0, curl_errno() 0 and an empty body. Before 2.9.1
+	 * that read as "http 0: null", fell through to the whole-batch refusal branch and paused
+	 * sending until someone ran `wp chtq resume` (15 days, Dec 2026). The resend carries the
+	 * same Idempotency-Key, so a batch toSend did receive is never sent twice.
+	 */
+	public static function is_unclear( $code, $errn ) {
+		return (bool) $errn || 0 === (int) $code || (int) $code >= 500;
+	}
+
+	/**
+	 * Stop all sending after toSend refused a whole batch, and tell the site admin once.
+	 * The email goes out on the first pause only; a later pause with the drain already
+	 * stopped, or the drain retrying every minute, sends nothing more until `wp chtq resume`.
+	 */
+	public static function pause( $msg ) {
+		$s = self::settings( true );
+		$first = ! $s['paused'];
+		$s['paused'] = $msg;
+		if ( $first ) {
+			$s['paused_at']       = time();
+			$s['pause_mailed_at'] = 0;
+		}
+		self::save( $s );
+		error_log( 'chtq: sending paused: ' . $msg );
+		if ( $s['pause_mailed_at'] ) {
+			return;
+		}
+		$s['pause_mailed_at'] = time();
+		self::save( $s ); // before sending, so a slow or failing wp_mail cannot repeat the alert
+		self::pause_alert( $msg );
+	}
+
+	/** The alert email. Plain text, sent through wp_mail (FluentSMTP), not through the queue. */
+	public static function pause_alert( $msg ) {
+		global $wpdb;
+		$to = (string) apply_filters( 'chtq_pause_alert_to', get_option( 'admin_email' ) );
+		if ( ! $to ) {
+			return false;
+		}
+		$waiting = (int) $wpdb->get_var( 'SELECT COUNT(*) FROM ' . self::table() . ' WHERE status IN (0,1)' );
+		$site    = wp_parse_url( home_url(), PHP_URL_HOST );
+		$body    = "toSend refused a whole batch, so the toSend queue on $site has stopped sending.\n\n"
+			. "Reason: $msg\n"
+			. 'Emails waiting: ' . number_format( $waiting ) . "\n\n"
+			. "FunnelKit already shows these broadcasts as sent, so their opens and clicks stay at 0 until the queue sends them.\n\n"
+			. "Check the reason (API key, credits) in toSend, then run:\n  wp chtq resume\n\n"
+			. 'Status: ' . admin_url( 'tools.php?page=chtq' ) . "\n\n"
+			. "This email is sent once per pause.\n";
+		$ok = wp_mail( $to, "toSend queue paused on $site", $body );
+		if ( ! $ok ) {
+			error_log( 'chtq: the pause alert email to ' . $to . ' could not be sent' );
+		}
+		return $ok;
 	}
 
 	public static function install() {
@@ -559,6 +622,11 @@ class CHTQ_CLI {
 			$s['enabled'] ? 'yes' : 'no', $s['workers'], ( $er = CHTQ::effective_rate( $s['rate'] ) ) ? $er . '/s' . ( 'auto' === $s['rate'] ? ' (auto)' : '' ) : 'unlimited',
 			$s['hold_until'] ? get_date_from_gmt( gmdate( 'Y-m-d H:i:s', $s['hold_until'] ), 'Y-m-d H:i:s T' ) : 'none',
 			$s['paused'] ?: 'no' ) );
+		if ( $s['paused'] ) {
+			WP_CLI::warning( sprintf( 'Sending is paused since %s; alert email %s. Fix the cause in toSend, then `wp chtq resume`.',
+				$s['paused_at'] ? get_date_from_gmt( gmdate( 'Y-m-d H:i:s', $s['paused_at'] ), 'Y-m-d H:i T' ) : 'an unknown time',
+				$s['pause_mailed_at'] ? 'sent to ' . get_option( 'admin_email' ) . ' at ' . get_date_from_gmt( gmdate( 'Y-m-d H:i:s', $s['pause_mailed_at'] ), 'Y-m-d H:i T' ) : 'not sent' ) );
+		}
 		WP_CLI::log( sprintf( 'prebuild=%s prebuild_min=%d build_workers=%d funnelkit=%s', $s['prebuild'] ? 'on' : 'off', $s['prebuild_min'], $s['build_workers'], ( $p = CHTQ_FK::compat_problems() ) ? implode( '; ', $p ) : 'compatible' ) );
 		WP_CLI::log( sprintf( 'light_pixel=%s (%s)', $s['light_pixel'] ? 'on' : 'off', is_file( CHTQ_Pixel::target() ) ? 'installed' : 'not installed' ) );
 		$ts = CHTQ::tosend_info();
@@ -868,8 +936,10 @@ class CHTQ_CLI {
 
 	/** Clear a pause set after toSend refused a whole batch. */
 	public function resume() {
-		$s           = CHTQ::settings();
-		$s['paused'] = '';
+		$s                    = CHTQ::settings();
+		$s['paused']          = '';
+		$s['paused_at']       = 0;
+		$s['pause_mailed_at'] = 0;
 		CHTQ::save( $s );
 		WP_CLI::success( 'Resumed.' );
 	}
@@ -1081,6 +1151,19 @@ class CHTQ_CLI {
 				}
 			} while ( $running && CURLM_OK === $st );
 
+			if ( CURLM_OK !== $st ) {
+				// The run loop stopped early: transfers still open report HTTP 0 and are resent.
+				WP_CLI::log( gmdate( 'H:i:s' ) . ' curl_multi stopped: ' . curl_multi_strerror( $st ) );
+			}
+			// Each finished transfer's own result code, in case curl_errno() on the handle
+			// does not carry it (it does on current PHP; this is a fallback).
+			$results = array();
+			while ( ( $info = curl_multi_info_read( $mh ) ) ) {
+				if ( CURLMSG_DONE === $info['msg'] ) {
+					$results[ spl_object_id( $info['handle'] ) ] = (int) $info['result'];
+				}
+			}
+
 			if ( $rate ) {
 				$next_at = $round_at + $in_round / $rate;
 			}
@@ -1089,7 +1172,7 @@ class CHTQ_CLI {
 			foreach ( $reqs as $k => $req ) {
 				$ch   = $req['ch'];
 				$code = (int) curl_getinfo( $ch, CURLINFO_RESPONSE_CODE );
-				$errn = curl_errno( $ch );
+				$errn = curl_errno( $ch ) ?: ( $results[ spl_object_id( $ch ) ] ?? 0 );
 				$body = json_decode( (string) curl_multi_getcontent( $ch ), true );
 				$up   = (int) curl_getinfo( $ch, CURLINFO_SIZE_UPLOAD );
 				curl_multi_remove_handle( $mh, $ch );
@@ -1102,8 +1185,9 @@ class CHTQ_CLI {
 				// otherwise it processes it as new, so this never sends a second copy.
 				// After 4 tries, a batch that ever fully reached toSend is marked unknown
 				// (status 5, check toSend before requeueing); one that never did is put back.
-				$req['uploaded'] = ! empty( $req['uploaded'] ) || ( $errn ? $up >= $req['len'] : $code > 0 );
-				$unclear         = $errn || $code >= 500;
+				$req['uploaded'] = ! empty( $req['uploaded'] ) || ( ( $errn || ! $code ) ? $up >= $req['len'] : true );
+				$unclear         = CHTQ::is_unclear( $code, $errn );
+				$why_unclear     = $errn ? 'curl ' . $errn : ( $code ? 'http ' . $code : 'no response' );
 				if ( isset( $replayed[ $k ] ) ) {
 					WP_CLI::log( gmdate( 'H:i:s' ) . ' toSend replayed its first answer for ' . $req['key'] );
 				}
@@ -1113,7 +1197,7 @@ class CHTQ_CLI {
 					$req['tries']++;
 					$replay[] = $req;
 					$retry    = true;
-					WP_CLI::log( gmdate( 'H:i:s' ) . ' ' . ( $errn ? 'curl ' . $errn : 'http ' . $code ) . ', resending ' . $req['key'] . ' (try ' . $req['tries'] . ')' );
+					WP_CLI::log( gmdate( 'H:i:s' ) . ' ' . $why_unclear . ', resending ' . $req['key'] . ' (try ' . $req['tries'] . ')' );
 				} elseif ( 429 === $code && $req['tries'] > 1 ) {
 					// A resend that was rate limited keeps its key and body.
 					unset( $req['ch'] );
@@ -1147,7 +1231,7 @@ class CHTQ_CLI {
 					}
 					$wpdb->query( 'COMMIT' );
 				} elseif ( $unclear && $req['uploaded'] ) {
-					$why = ( $errn ? 'curl ' . $errn : 'http ' . $code ) . ' after ' . $req['tries'] . ' tries with key ' . $req['key'];
+					$why = $why_unclear . ' after ' . $req['tries'] . ' tries with key ' . $req['key'];
 					$wpdb->query( $wpdb->prepare( "UPDATE $t SET status = 5, claim = NULL, error = %s WHERE id IN ($in)", $why . ': may have been sent, not retried' ) );
 				} elseif ( 429 === $code ) {
 					// Rate limited: nothing in the batch was accepted. Put it back without
@@ -1156,16 +1240,14 @@ class CHTQ_CLI {
 					$limited = max( $limited, min( 60, $retry_after[ $k ] ?? 5 ) );
 				} elseif ( $unclear ) {
 					// Never reached toSend in 4 tries: safe to put back as new batches.
-					$why = 'curl ' . $errn . ', never reached toSend';
+					$why = $why_unclear . ', never reached toSend';
 					$wpdb->query( $wpdb->prepare( "UPDATE $t SET status = IF(attempts >= 4, 3, 0), attempts = attempts + 1, claim = NULL, error = %s WHERE id IN ($in)", $why ) );
 					$retry = true;
 				} else {
 					// 401/403/422 for the whole batch: put it back and stop everything.
 					$msg = 'http ' . $code . ': ' . substr( wp_json_encode( $body ), 0, 300 );
 					$wpdb->query( $wpdb->prepare( "UPDATE $t SET status = 0, claim = NULL, error = %s WHERE id IN ($in)", $msg ) );
-					$s           = CHTQ::settings();
-					$s['paused'] = $msg;
-					CHTQ::save( $s );
+					CHTQ::pause( $msg );
 				}
 			}
 			curl_multi_close( $mh );
