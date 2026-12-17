@@ -45,3 +45,5 @@ FunnelKit also prepares a broadcast (works out the audience and creates a record
 ## Ideas for toSend
 
 - An idempotency option in the official SDKs and in FluentSMTP's toSend driver.
+
+- **Treat "no response at all" as a timeout, never as a refusal (found Dec 2026).** A curl_multi transfer that never finished reports HTTP 0, `curl_errno()` 0 and an empty body. Up to 2.9.0 the drain only resent on a curl error or a 5xx, so that one request read as "http 0: null", landed in the branch meant for a whole-batch refusal (bad key, no credit) and paused all sending. Nothing cleared the pause and nothing alerted anyone, so a site sat paused for 15 days while FunnelKit showed every waiting email as sent, with 0 opens. Since 2.9.1, HTTP 0 is resent with the same Idempotency-Key like any timeout, and a real pause emails the site admin once (`chtq_pause_alert_to` changes the address) and shows its start time in `wp chtq status`.
